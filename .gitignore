@@ -34,3 +34,28 @@ meeting_notes.md
 #  and can be added to the global gitignore or merged into this file.  For a more nuclear
 #  option (not recommended) you can uncomment the following to ignore the entire idea folder.
 .idea/
+
+# Local datasets, private evaluation outputs and trained weights
+runs/
+audit/
+results/
+logs/
+*.pt
+*.joblib
+*.ckpt
+*.safetensors
+*.csv
+*.xls
+*.xlsx
+*.log
+*.npz
+*.zip
+fit.json
+summary.json
+alignment.json
+split.json
+subject_split.json
+validation_rank*.json
+*_windows.sha256
+.venv/
+.ruff_cache/

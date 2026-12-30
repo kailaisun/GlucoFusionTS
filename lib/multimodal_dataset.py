@@ -1,197 +1,197 @@
-"""
-Multimodal CGM Dataset for MambaFormer + DINOv2 fusion experiments.
+"""One source partition and one window definition for all models."""
 
-Each sample returns:
-  cgm_seq       : (IN_LEN,) float32 – normalized CGM history window
-  images        : (4, 3, 224, 224) float32 – [RP, Spectrogram, GAF, MTF]
-  tod_enc       : (2,) float32 – [sin, cos] cyclic time-of-day encoding
-  target        : scalar float32 – normalized glucose at the forecast horizon
-  ds_name       : str – dataset label (for correct inverse-transform)
+import hashlib
+import json
+from dataclasses import dataclass
+from pathlib import Path
 
-Subject-independent train/val/test split mirrors the existing MambaFormer baseline:
-  - DataFormatter config with random_state=0 (default in all yaml configs)
-  - 15% of train id_segment keys held out as validation
-"""
-import os
-import sys
-import yaml
-import math
 import numpy as np
-import torch
-from torch.utils.data import Dataset
-from torchvision import transforms
 
-sys.path.append(os.path.join(os.path.dirname(__file__), '..'))
-from data_formatter.base import DataFormatter
-from lib.ts_image_gen import generate_ts_images, load_ts_images_as_tensors
+from data_formatter.base import COHORTS, STEP, load_cohort
+from data_formatter.utils import SPLIT_SEED, SPLITS, SUBJECT_COUNTS, assert_disjoint
 
-DATASETS = ['weinstock', 'colas', 'dubosson', 'hall', 'iglu']
-IN_LEN   = 96    # 8 hours of history at 5-min intervals
-STRIDE   = 12    # slide window by 12 steps (60 min) for efficiency
-
-# Standard ImageNet normalization expected by DINOv2
-_DINO_TRANSFORM = transforms.Compose([
-    transforms.ToTensor(),
-    transforms.Normalize(mean=[0.485, 0.456, 0.406],
-                         std=[0.229, 0.224, 0.225]),
-])
+HORIZONS = (15, 30, 45, 60, 75, 90)
+HISTORY = 96
+STRIDE = 12
 
 
-# ─── data loading helpers ────────────────────────────────────────────────────
+@dataclass(frozen=True)
+class MinMax:
+    low: float
+    high: float
 
-def _load_dataset_splits(ds_name, cache_root='./cache/ts_images'):
-    """
-    Load one CGM dataset via DataFormatter and return segment series dicts.
+    @classmethod
+    def fit(cls, train_segments):
+        low = float(min(s.glucose.min() for s in train_segments))
+        high = float(max(s.glucose.max() for s in train_segments))
+        if not np.isfinite([low, high]).all() or high <= low:
+            raise ValueError("Invalid source training range")
+        return cls(low, high)
 
-    Returns
-    -------
-    train_segs, val_segs, test_segs : dict
-        {seg_id: {'series': np.ndarray, 'hours': np.ndarray,
-                  'minutes': np.ndarray, 'scaler': sklearn.scaler,
-                  'ds_name': str, 'cache_root': str}}
-    scaler : sklearn MinMaxScaler (per-target, fitted on train)
-    """
-    config_path = f'./config/{ds_name}.yaml'
-    with open(config_path) as f:
-        config = yaml.safe_load(f)
-    config['scaling_params']['scaler'] = 'MinMaxScaler'
+    def normalize(self, values):
+        return ((np.asarray(values, dtype=np.float64) - self.low) / (self.high - self.low)).astype(
+            np.float32
+        )
 
-    fmt = DataFormatter(config)
-    tc     = fmt.get_column('target')[0]
-    sid_c  = fmt.get_column('sid')       # 'id_segment' – unique continuous segment ID
-    scaler = fmt.scalers[tc]
-
-    def _df_to_segs(df):
-        segs = {}
-        for seg_id, grp in df.groupby(sid_c):
-            grp = grp.sort_values(fmt.get_column('time'))
-            key = f'{ds_name}_{seg_id}'
-            segs[key] = {
-                'series':  grp[tc].values.astype(np.float32),
-                'hours':   grp['time_hour'].values.astype(np.float32),
-                'minutes': grp['time_minute'].values.astype(np.float32),
-                'scaler':  scaler,
-                'ds_name': ds_name,
-                'cache_root': os.path.join(cache_root, ds_name, str(seg_id)),
-            }
-        return segs
-
-    all_train_segs = _df_to_segs(fmt.train_data)
-
-    # Replicate the 85/15 train-val subject split from combined_mambaformer.py
-    seg_ids = list(all_train_segs.keys())
-    n_val   = max(1, int(0.15 * len(seg_ids)))
-    val_ids = set(seg_ids[-n_val:])
-
-    train_segs = {k: v for k, v in all_train_segs.items() if k not in val_ids}
-    val_segs   = {k: v for k, v in all_train_segs.items() if k     in val_ids}
-    test_segs  = _df_to_segs(fmt.test_data)
-
-    return train_segs, val_segs, test_segs, scaler
+    def inverse(self, values):
+        normalized = np.asarray(values, dtype=np.float64)
+        raw = normalized * (self.high - self.low) + self.low
+        # Recover exact ties in the float32 training representation. Never
+        # round ordinary predictions or merge adjacent floating-point values.
+        for threshold in (70.0, 180.0):
+            raw = np.where(normalized == float(self.normalize(threshold)), threshold, raw)
+        return raw
 
 
-def load_all_splits(cache_root='./cache/ts_images'):
-    """Load all 5 datasets and merge train/val/test dicts."""
-    all_train, all_val, all_test, scalers = {}, {}, {}, {}
-    for ds in DATASETS:
-        tr, va, te, sc = _load_dataset_splits(ds, cache_root)
-        all_train.update(tr)
-        all_val.update(va)
-        all_test.update(te)
-        scalers[ds] = sc
-    return all_train, all_val, all_test, scalers
+def load_all_splits(folder):
+    parts = {name: [] for name in SPLITS}
+    for cohort in COHORTS:
+        allocated = load_cohort(folder, cohort)
+        actual = tuple(len({s.subject for s in allocated[name]}) for name in SPLITS)
+        if actual != SUBJECT_COUNTS[cohort]:
+            raise ValueError(f"{cohort}: unexpected participant counts {actual}")
+        for name in SPLITS:
+            parts[name].extend(allocated[name])
+    verify_partition(parts)
+    check_duplicate_histories(parts)
+    return parts, MinMax.fit(parts["train"])
 
 
-# ─── sliding window index builder ────────────────────────────────────────────
+def verify_partition(parts):
+    """Check ownership across every segment before serving any split."""
+    owners = {name: {s.subject for s in segments} for name, segments in parts.items()}
+    assert_disjoint(owners)
+    for name in SPLITS:
+        keys = {(seg.cohort, seg.subject) for seg in parts[name]}
+        if len(keys) != len(owners[name]) or {k[0] for k in keys} != set(SUBJECT_COUNTS):
+            raise ValueError("Missing cohort or ambiguous participant alias")
+        for cohort, quota in SUBJECT_COUNTS.items():
+            if sum(c == cohort for c, _ in keys) != quota[SPLITS.index(name)]:
+                raise ValueError(f"Incorrect participant count for {cohort} in {name}")
 
-def _build_windows(segs_dict, horizon, in_len=IN_LEN, stride=STRIDE):
-    """
-    Build a list of (seg_entry, window_start) pairs for all segments.
 
-    horizon : int – number of 5-min steps ahead to predict
-    """
-    windows = []
-    for seg_id, entry in segs_dict.items():
-        series = entry['series']
-        max_start = len(series) - in_len - horizon  # inclusive upper bound
-        for start in range(0, max_start + 1, stride):
-            windows.append((entry, seg_id, start))
+def check_duplicate_histories(parts):
+    """Longer horizons are subsets of the shortest horizon's available inputs."""
+    owners = {}
+    for name in SPLITS:
+        for row in window_rows(parts[name], min(HORIZONS)):
+            x = row["x_raw"]
+            # Constant readings at different times can reflect a sensor limit.
+            key = (hashlib.sha256(x.tobytes()).digest(), row["origin"] if np.ptp(x) == 0 else None)
+            if owners.setdefault(key, name) != name:
+                raise ValueError("Duplicate 96-point CGM history across partitions")
+
+
+def subject_manifest(parts):
+    """Stable local aliases. Each row describes one person, regardless of segment count."""
+    rows = sorted({(s.cohort, s.subject, name) for name in SPLITS for s in parts[name]})
+    if len(rows) != len({subject for _, subject, _ in rows}):
+        raise ValueError("Subject assigned more than once")
+    if len(rows) != sum(map(sum, SUBJECT_COUNTS.values())):
+        raise ValueError("Incomplete subject manifest")
+    return rows
+
+
+def partition_digest(parts):
+    spec = {"seed": SPLIT_SEED, "members": subject_manifest(parts)}
+    return hashlib.sha256(json.dumps(spec, sort_keys=True).encode()).hexdigest()
+
+
+def source_windows(parts, name, scaler, horizon):
+    """Refuse to silently lose or transfer participants at a given horizon."""
+    verify_partition(parts)
+    if scaler != MinMax.fit(parts["train"]):
+        raise ValueError("MinMax must be fitted on the source training partition")
+    windows = Windows(window_rows(parts[name], horizon), scaler, horizon)
+    expected = {(seg.cohort, seg.subject) for seg in parts[name]}
+    if set(zip(windows.cohort, windows.subject, strict=True)) != expected:
+        raise ValueError(f"{name}: participant assignment changed at {horizon} min")
     return windows
 
 
-# ─── PyTorch Dataset ─────────────────────────────────────────────────────────
+def source_hashes(folder):
+    return {ds: hashlib.sha256((Path(folder) / f"{ds}.csv").read_bytes()).hexdigest() for ds in COHORTS}
 
-class MultimodalCGMDataset(Dataset):
-    """
-    Parameters
-    ----------
-    segs_dict  : {seg_id -> segment entry dict}  (from load_all_splits)
-    horizon    : prediction horizon in 5-min steps (9 → 45 min, 12 → 60 min)
-    in_len     : input window length in steps (default: IN_LEN=96)
-    image_size : side length for PNG images (224 for DINOv2)
-    precompute : if True, pre-generate all missing images at init time
-    """
 
-    def __init__(self, segs_dict, horizon, in_len=IN_LEN,
-                 image_size=224, precompute=False):
-        self.horizon    = horizon
-        self.in_len     = in_len
-        self.image_size = image_size
-        self.transform  = _DINO_TRANSFORM
-        self.windows    = _build_windows(segs_dict, horizon, in_len=in_len)
+def window_rows(segments, horizon):
+    if horizon not in HORIZONS:
+        raise ValueError(f"Invalid forecast horizon {horizon}")
+    steps = horizon // 5
+    for seg in segments:
+        if not np.all(np.diff(seg.time) == STEP):
+            raise ValueError("Non-contiguous 5-minute segment")
+        for i in range(0, len(seg.time) - HISTORY - steps + 1, STRIDE):
+            origin = i + HISTORY - 1
+            # A measured endpoint ensures that all interpolated inputs are
+            # supported exclusively by readings available by forecast time.
+            if not seg.measured[origin]:
+                continue
+            target = origin + steps
+            yield dict(
+                subject=seg.subject,
+                cohort=seg.cohort,
+                segment=seg.segment,
+                origin=seg.time[origin],
+                target_time=seg.time[target],
+                x_raw=seg.glucose[i : origin + 1],
+                y_raw=seg.glucose[target],
+                target_measured=bool(seg.measured[target]),
+            )
 
-        if precompute:
-            self._precompute_images()
 
-    def _img_dir(self, entry, start):
-        """Cache path includes in_len so 48-step and 96-step images don't collide."""
-        return os.path.join(entry['cache_root'], f'len{self.in_len}', str(start))
+class Windows:
+    """Preserve raw targets for scoring, including exact threshold ties."""
 
-    def _precompute_images(self):
-        """Generate and cache all images (skip if already on disk)."""
-        try:
-            from tqdm import tqdm
-            it = tqdm(self.windows, desc='Generating TS images', ncols=80)
-        except ImportError:
-            it = self.windows
+    def __init__(self, rows, scaler, horizon):
+        if horizon not in HORIZONS:
+            raise ValueError("Unsupported horizon")
+        rows = list(rows)
+        if not rows:
+            raise ValueError("No eligible windows")
+        self.horizon = horizon
+        self.scaler = scaler
+        self.subject = np.array([r["subject"] for r in rows])
+        self.cohort = np.array([r.get("cohort", "ShanghaiT2DM") for r in rows])
+        self.segment = np.array([r.get("segment", 0) for r in rows])
+        self.origin = np.array([r["origin"] for r in rows], dtype="datetime64[ns]")
+        self.target_time = np.array([r["target_time"] for r in rows], dtype="datetime64[ns]")
+        self.measured = np.array([r.get("target_measured", True) for r in rows])
+        self.x_raw = np.stack([r["x_raw"] for r in rows]).astype(np.float64)
+        self.y_raw = np.array([r["y_raw"] for r in rows], dtype=np.float64)
+        if (
+            self.x_raw.shape != (len(rows), HISTORY)
+            or self.y_raw.shape != (len(rows),)
+            or not np.isfinite(self.x_raw).all()
+            or not np.isfinite(self.y_raw).all()
+            or not np.all(self.target_time - self.origin == np.timedelta64(horizon, "m"))
+        ):
+            raise ValueError("Invalid history, horizon or label")
+        if len(set(zip(self.subject, self.origin, strict=True))) != len(rows):
+            raise ValueError("Duplicate forecast origin within a participant")
+        self.x = scaler.normalize(self.x_raw)
+        self.y = scaler.normalize(self.y_raw)
+        self.tod = self.time_of_day()
 
-        for entry, seg_id, start in it:
-            x = entry['series'][start: start + self.in_len]
-            generate_ts_images(x, self._img_dir(entry, start), size=self.image_size)
+    def time_of_day(self):
+        minute = self.origin.astype("datetime64[m]").astype(np.int64) % 1440
+        angle = 2 * np.pi * minute / 1440
+        return np.column_stack((np.sin(angle), np.cos(angle))).astype(np.float32)
+
+    def check_alignment(self):
+        """Reject a separately permuted sequence, clock or target before batching."""
+        if (
+            not np.array_equal(self.x, self.scaler.normalize(self.x_raw))
+            or not np.array_equal(self.y, self.scaler.normalize(self.y_raw))
+            or not np.array_equal(self.tod, self.time_of_day())
+            or not np.all(self.target_time - self.origin == np.timedelta64(self.horizon, "m"))
+        ):
+            raise ValueError("History, time of day or label is out of alignment")
 
     def __len__(self):
-        return len(self.windows)
+        return len(self.y_raw)
 
-    def __getitem__(self, idx):
-        entry, seg_id, start = self.windows[idx]
-        series  = entry['series']
-        hours   = entry['hours']
-        minutes = entry['minutes']
-
-        # ── CGM sequence ──
-        cgm_seq = torch.from_numpy(series[start: start + self.in_len])
-
-        # ── Target: single glucose value horizon steps ahead ──
-        target = torch.tensor(series[start + self.in_len + self.horizon - 1],
-                              dtype=torch.float32)
-
-        # ── Time-of-day cyclic encoding at last input step ──
-        tod_idx  = start + self.in_len - 1
-        minofday = float(hours[tod_idx]) * 60.0 + float(minutes[tod_idx])
-        angle    = 2.0 * math.pi * minofday / 1440.0
-        tod_enc  = torch.tensor([math.sin(angle), math.cos(angle)],
-                                dtype=torch.float32)
-
-        # ── Images (lazy-generate if missing, then load) ──
-        img_dir = self._img_dir(entry, start)
-        generate_ts_images(series[start: start + self.in_len],
-                           img_dir, size=self.image_size)
-        images = load_ts_images_as_tensors(img_dir, self.transform)  # (4, 3, 224, 224)
-
-        return {
-            'cgm_seq':  cgm_seq,          # (in_len,)
-            'images':   images,           # (4, 3, H, W)
-            'tod_enc':  tod_enc,          # (2,)
-            'target':   target,           # scalar
-            'ds_name':  entry['ds_name'], # str  (for inverse-transform)
-        }
+    def digest(self):
+        h = hashlib.sha256()
+        for array in (self.subject, self.origin, self.target_time, self.x_raw, self.y_raw):
+            h.update(np.ascontiguousarray(array).tobytes())
+        return h.hexdigest()

@@ -1,23 +1,11 @@
 #!/usr/bin/env bash
+# Retain the published command name. Each model uses all 256 DINOv2 patches.
 set -euo pipefail
-
 cd "$(dirname "$0")/.."
-
-GPU="${GPU:-0}"
-PYTHON="${PYTHON:-python}"
-RESULTS_DIR="${RESULTS_DIR:-results/mambaformer_win96_single_img_gated_pooled}"
-HORIZONS="${HORIZONS:-15,30,45,60,75,90}"
-
-mkdir -p "$RESULTS_DIR" logs
-
-for IMAGE_TYPE in rp spectrogram gaf mtf; do
-  "$PYTHON" -u train_mamba_single_img.py \
-    --image_type "$IMAGE_TYPE" \
-    --in_len 96 \
-    --gpu "$GPU" \
-    --fusion_mode gated_residual \
-    --dino_pool mean \
-    --horizons "$HORIZONS" \
-    --results_dir "$RESULTS_DIR" \
-    2>&1 | tee "logs/mambaformer_win96_${IMAGE_TYPE}_gated_pooled.log"
+for kind in spectrogram rp gaf mtf line; do
+    "${PYTHON:-python}" -u train_mamba_single_img.py \
+        --data "${DATA:-raw_data}" --results_dir "${RESULTS_DIR:-runs/paper}" \
+        --gpu "${GPU:-0}" --seed "${SEED:-0}" --horizons "${HORIZONS:-15,30,45,60,75,90}" \
+        --image_type "$kind" --in_len 96 --fusion_mode gated_residual \
+        --dino_pool none --use_tod --lr 1e-4 --weight_decay 1e-4 --dropout 0.1 "$@"
 done

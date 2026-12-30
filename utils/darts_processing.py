@@ -81,7 +81,7 @@ def load_data(seed = 0,
     Parameters
     ----------
     seed: int
-        Random seed for data splitting.
+        Retained for compatibility. Model seeds never change the subject split.
     study_file: str
         Path to the study file.
     dataset: str
@@ -105,11 +105,11 @@ def load_data(seed = 0,
     # load data
     with open(f'./config/{dataset}.yaml', 'r') as f:
         config = yaml.safe_load(f)
-    config['split_params']['random_state'] = seed
     formatter = DataFormatter(config, study_file = study_file)
     assert dataset is not None, 'dataset must be specified in the load_data call'
     assert use_covs is not None, 'use_covs must be specified in the load_data call'
 
+    print("Subject-independent evaluation: test and test_ood refer to the same held-out IDs.")
     # convert to series
     time_col = formatter.get_column('time')
     group_col = formatter.get_column('sid')
@@ -122,8 +122,8 @@ def load_data(seed = 0,
     # build series
     series, scalers = make_series({'train': formatter.train_data,
                                     'val': formatter.val_data,
-                                    'test': formatter.test_data.loc[~formatter.test_data.index.isin(formatter.test_idx_ood)],
-                                    'test_ood': formatter.test_data.loc[formatter.test_data.index.isin(formatter.test_idx_ood)]},
+                                    # Both legacy keys refer to the same held-out cohort.
+                                    'test': formatter.test_data},
                                     time_col,
                                     group_col,
                                     {'target': target_col,
@@ -132,7 +132,7 @@ def load_data(seed = 0,
                                     'future': future_cols})
     if not use_covs:
         # set dynamic and future covariates to None
-        for split in ['train', 'val', 'test', 'test_ood']:
+        for split in ['train', 'val', 'test']:
             for cov in ['dynamic', 'future']:
                 series[split][cov] = None
     elif use_covs and cov_type == 'mixed':
@@ -140,27 +140,28 @@ def load_data(seed = 0,
     elif use_covs and cov_type == 'past':
         # use future covariates as dynamic (past) covariates
         if series['train']['dynamic'] is None:
-            for split in ['train', 'val', 'test', 'test_ood']:
+            for split in ['train', 'val', 'test']:
                 series[split]['dynamic'] = series[split]['future']
         else:
-            for split in ['train', 'val', 'test', 'test_ood']:
+            for split in ['train', 'val', 'test']:
                 for i in range(len(series[split]['future'])):
                     series[split]['dynamic'][i] = series[split]['dynamic'][i].concatenate(series[split]['future'][i], axis=1)
         # erase future covariates
-        for split in ['train', 'val', 'test', 'test_ood']:
+        for split in ['train', 'val', 'test']:
             series[split]['future'] = None
     elif use_covs and cov_type == 'dual':
         # erase dynamic (past) covariates
-        for split in ['train', 'val', 'test', 'test_ood']:
+        for split in ['train', 'val', 'test']:
             series[split]['dynamic'] = None
     
     if use_static_covs:
         # attach static covariates to series
-        for split in ['train', 'val', 'test', 'test_ood']:
+        for split in ['train', 'val', 'test']:
             for i in range(len(series[split]['target'])):
                 static_covs = series[split]['static'][i][0].pd_dataframe()
                 series[split]['target'][i] = series[split]['target'][i].with_static_covariates(static_covs)
 
+    series['test_ood'] = series['test']  # Compatibility alias only.
     return formatter, series, scalers
 
 def reshuffle_data(formatter: DataFormatter, 
@@ -176,7 +177,7 @@ def reshuffle_data(formatter: DataFormatter,
     formatter: DataFormatter
         Data formatter object containing the data
     seed: int
-        Random seed for data splitting.
+        Retained for compatibility. Model seeds never change the subject split.
     use_covs: bool
         Whether to use covariates.
     cov_type: str
@@ -197,6 +198,7 @@ def reshuffle_data(formatter: DataFormatter,
     formatter.reshuffle(seed)
     assert use_covs is not None, 'use_covs must be specified in the reshuffle_data call'
 
+    print("Subject-independent evaluation: test and test_ood refer to the same held-out IDs.")
     # convert to series
     time_col = formatter.get_column('time')
     group_col = formatter.get_column('sid')
@@ -209,8 +211,8 @@ def reshuffle_data(formatter: DataFormatter,
     # build series
     series, scalers = make_series({'train': formatter.train_data,
                                     'val': formatter.val_data,
-                                    'test': formatter.test_data.loc[~formatter.test_data.index.isin(formatter.test_idx_ood)],
-                                    'test_ood': formatter.test_data.loc[formatter.test_data.index.isin(formatter.test_idx_ood)]},
+                                    # Both legacy keys refer to the same held-out cohort.
+                                    'test': formatter.test_data},
                                     time_col,
                                     group_col,
                                     {'target': target_col,
@@ -220,31 +222,34 @@ def reshuffle_data(formatter: DataFormatter,
     
     if not use_covs:
         # set dynamic and future covariates to None
-        for split in ['train', 'val', 'test', 'test_ood']:
+        for split in ['train', 'val', 'test']:
             for cov in ['dynamic', 'future']:
                 series[split][cov] = None
     elif use_covs and cov_type == 'past':
         # use future covariates as dynamic covariates
         if series['train']['dynamic'] is None:
-            for split in ['train', 'val', 'test', 'test_ood']:
+            for split in ['train', 'val', 'test']:
                 series[split]['dynamic'] = series[split]['future']
         # or attach them to dynamic covariates
         else:
-            for split in ['train', 'val', 'test', 'test_ood']:
+            for split in ['train', 'val', 'test']:
                 for i in range(len(series[split]['future'])):
                     series[split]['dynamic'][i] = series[split]['dynamic'][i].concatenate(series[split]['future'][i], axis=1)
+        for split in ['train', 'val', 'test']:
+            series[split]['future'] = None
     elif use_covs and cov_type == 'dual':
         # set dynamic covariates to None, because they are not supported
-        for split in ['train', 'val', 'test', 'test_ood']:
+        for split in ['train', 'val', 'test']:
             series[split]['dynamic'] = None
     
     if use_static_covs:
         # attach static covariates to series
-        for split in ['train', 'val', 'test', 'test_ood']:
+        for split in ['train', 'val', 'test']:
             for i in range(len(series[split]['target'])):
                 static_covs = series[split]['static'][i][0].pd_dataframe()
                 series[split]['target'][i] = series[split]['target'][i].with_static_covariates(static_covs)
     
+    series['test_ood'] = series['test']  # Compatibility alias only.
     return formatter, series, scalers
 
 class ScalerCustom:

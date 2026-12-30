@@ -143,9 +143,8 @@ interpolation_params:
 
 # Splitting parameters
 split_params:
-  test_percent_subjects: 0.1
-  length_segment: 240
-  random_state: 0
+  unit: subject
+  random_state: 0  # fixed quotas in data_formatter/utils.py
 
 # Encoding parameters
 encoding_params:

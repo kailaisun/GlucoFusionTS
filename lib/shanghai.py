@@ -1,10 +1,4 @@
-"""ShanghaiT2DM external windows, in mg/dL, with observed 15-minute targets.
-
-The caller applies a fixed source-training scaler and frozen model weights.
-The common-origin policy, hourly stride and 30–450 mg/dL quality filter
-follow the Shanghai evaluation implementation. Section 4.1 specifies the
-sampling intervals, length, historical interpolation and measured targets.
-"""
+"""ShanghaiT2DM histories on a five-minute grid with native, observed targets."""
 
 from collections.abc import Iterator
 from pathlib import Path
@@ -12,7 +6,8 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-HORIZONS = (15, 30, 45, 60, 75, 90)
+from lib.protocol import HORIZONS
+
 _SAMPLE = np.timedelta64(15, "m")
 _HISTORY = np.arange(-480, 1, 15)
 _GRID = np.arange(-475, 1, 5)
@@ -20,7 +15,6 @@ _STRIDE = 4
 
 
 def _records(path: Path) -> Iterator[tuple[np.ndarray, np.ndarray]]:
-    """Read a recording at a time, skipping non-CGM sheets in the workbooks."""
     found = False
     with pd.ExcelFile(path) as book:
         for sheet in book.sheet_names:
@@ -45,12 +39,7 @@ def _records(path: Path) -> Iterator[tuple[np.ndarray, np.ndarray]]:
 
 
 def load_windows(folder: Path, horizon: int) -> Iterator[dict]:
-    """Yield the requested horizon at origins valid for *all* six horizons.
-
-    Each visit is a separate recording. Workbooks with the same prefix before
-    the first underscore represent one participant. Only local aliases leave
-    this function. They are stable across horizons for the same set of files.
-    """
+    """Use common origins across horizons and group visits by participant prefix."""
     if not isinstance(horizon, (int, np.integer)) or horizon not in HORIZONS:
         raise ValueError(f"Shanghai horizon must be one of {HORIZONS} minutes")
     paths = sorted(
@@ -69,8 +58,7 @@ def load_windows(folder: Path, horizon: int) -> Iterator[dict]:
         for times, values in _records(path):
             boundaries = np.flatnonzero(np.diff(times) != _SAMPLE) + 1
             for start, stop in zip(np.r_[0, boundaries], np.r_[boundaries, times.size], strict=True):
-                # 33 native readings span 480 minutes. The last 96 five-minute
-                # grid points end at the observed origin and span 475 minutes.
+                # The first interpolated input at -475 min needs the reading at -480 min.
                 first = start + len(_HISTORY) - 1
                 for i in range(first, stop - max(HORIZONS) // 15, _STRIDE):
                     origin = times[i]

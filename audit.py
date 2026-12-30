@@ -5,6 +5,7 @@ import hashlib
 import json
 from collections import defaultdict
 from dataclasses import asdict
+from itertools import combinations
 from pathlib import Path
 
 import pandas as pd
@@ -46,13 +47,14 @@ def audit(folder, out):
         for seg in parts[pool]:
             key = hashlib.sha256(seg.time.tobytes() + seg.glucose.tobytes()).digest()
             traces[key].append(pool)
-    if any(len(set(pools)) > 1 for pools in traces.values()):
+    cross_group = sum(len(set(pools)) > 1 for pools in traces.values())
+    if cross_group:
         raise ValueError("A complete time-stamped recording crosses partitions")
     report["duplicate_segments_within_group"] = {
         pool: sum(pools.count(pool) - 1 for pools in traces.values() if pool in pools)
         for pool in SPLITS
     }
-    report["cross_group_identical_timed_segments"] = 0
+    report["cross_group_identical_timed_segments"] = cross_group
     rows = []
     for h in HORIZONS:
         windows = {k: source_windows(parts, k, scaler, h) for k in SPLITS}
@@ -72,10 +74,11 @@ def audit(folder, out):
                 row[name + "_observed_targets"] = int(w.measured[mask].sum())
             if tuple(len(members[k]) for k in SPLITS) != SUBJECT_COUNTS[cohort]:
                 raise ValueError(f"{cohort}: incorrect split at {h} min")
-            for left, right in (("train", "val"), ("train", "test"), ("val", "test")):
+            for left, right in combinations(SPLITS, 2):
                 row[left + "_" + right + "_overlap"] = len(members[left] & members[right])
             rows.append(row)
-        print(h, {k: len(w) for k, w in windows.items()}, "pairwise overlap = 0", flush=True)
+        overlap = sum(len(ids[a] & ids[b]) for a, b in combinations(SPLITS, 2))
+        print(h, {k: len(w) for k, w in windows.items()}, "pairwise overlap =", overlap, flush=True)
     out.mkdir(parents=True, exist_ok=True)
     (out / "split.json").write_text(json.dumps(report, indent=2) + "\n")
     pd.DataFrame(subject_manifest(parts), columns=["cohort", "subject", "split"]).to_csv(

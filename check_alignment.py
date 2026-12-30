@@ -37,7 +37,7 @@ def unit(x):
 
 
 def reference(history, kind):
-    """Section 3.4.1. Compute expected pixels from the raw window after train scaling."""
+    """Compute reference pixels from the raw input and training scale."""
     x = history.astype(np.float64)
     u = unit(x)
     if kind == "line":
@@ -60,8 +60,7 @@ def reference(history, kind):
         field = (transitions / freq[:, None])[np.ix_(state, state)]
     elif kind == "spectrogram":
         expected = np.log1p(np.abs(_DFT @ (x[_INDEX] * _WIN).T) ** 2)
-        # Compare before quantization. Equivalent transforms may round opposite
-        # ways at uint8 boundaries. Use the verified FFT field for pixel checks.
+        # Compare power before quantization to avoid uint8 rounding differences.
         field = spectrogram(x)
         if not np.allclose(field, expected, atol=1e-12, rtol=1e-12):
             raise ValueError("Fourier power differs from direct DFT")
@@ -121,7 +120,6 @@ def compare_rows(master, current, lookup):
     for attribute in ("cohort", "subject", "segment", "origin", "x_raw", "x", "tod"):
         if not np.array_equal(getattr(master, attribute)[indices], getattr(current, attribute)):
             raise ValueError(f"Different {attribute} for the same forecast origin")
-    # Time of day at the last input, not the future target.
     minutes = (current.origin - current.origin.astype("datetime64[D]")) / np.timedelta64(1, "m")
     theta = 2 * np.pi * minutes / 1440
     np.testing.assert_allclose(current.tod, np.stack([np.sin(theta), np.cos(theta)], 1), atol=1e-7)

@@ -46,6 +46,21 @@ class ProtocolTests(unittest.TestCase):
             self.assertEqual(summary[outcome]["fp"], 1)
             self.assertAlmostEqual(summary[outcome]["f1_pct"], 200 / 3)
 
+    def test_interpolated_targets_are_separate_in_all_strata(self):
+        w = windows("held")
+        w.measured[:] = [False, True, True, True]
+        _, report = evaluate(w, w.y)
+        self.assertEqual(report["interpolated_targets"], 1)
+        self.assertEqual(report["pooled"]["hypo"]["positive_windows"], 1)
+        self.assertEqual(report["measured_targets_only"]["hypo"]["positive_windows"], 0)
+        for group in ("cohort", "population", "range_group", "absolute_change"):
+            strata = report["measured_strata"][group]
+            self.assertEqual(sum(v["windows"] for v in strata.values() if v), 3)
+        w.measured[:] = False
+        _, report = evaluate(w, w.y)
+        self.assertIsNone(report["measured_targets_only"])
+        self.assertIsNone(report["measured_strata"])
+
     def test_float32_threshold_ties_and_adjacent_values(self):
         w = windows("held")
         frame, report = evaluate(w, w.y)

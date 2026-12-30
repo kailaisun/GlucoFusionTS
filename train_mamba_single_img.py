@@ -1,22 +1,23 @@
-"""Train a single GlucoImg representation using the subject-independent pipeline.
-
-The paper path first fits missing validation candidates at all six horizons.
-Use --plan to inspect the stages without training. Model choice never uses test data.
-For a prespecified MambaFormer comparison, use run.py fit --fixed-backbone.
-"""
+"""Fit sequence candidates, rank them jointly across seeds and horizons, then train GlucoImg."""
 
 import argparse
 import shlex
 from pathlib import Path
 
-from lib.models import SEQUENCE_MODELS
-from lib.multimodal_dataset import HORIZONS
-from run import main, parse_args, run_folder
+from lib.models import IMAGE_MODELS, SEQUENCE_MODELS
+from lib.protocol import (
+    BATCH_SIZE,
+    DROPOUT,
+    HISTORY,
+    HORIZONS,
+    LEARNING_RATE,
+    MAX_EPOCHS,
+    PATIENCE,
+    WEIGHT_DECAY,
+)
+from run import check_seeds, main, parse_args, run_folder, seed_options
 
-IMAGE_NAMES = {
-    "spectrogram": "glucoimg",
-    **{kind: f"glucoimg_{kind}" for kind in ("line", "rp", "gaf", "mtf")},
-}
+IMAGE_NAMES = {kind: model for model, kind in IMAGE_MODELS.items()}
 
 
 def horizons(value):
@@ -35,29 +36,31 @@ def options(argv=None):
     parser.add_argument("--results_dir", "--out", dest="out", type=Path, default=Path("runs/paper"))
     parser.add_argument("--image_type", choices=IMAGE_NAMES, default="spectrogram")
     parser.add_argument("--horizons", type=horizons, default=list(HORIZONS))
-    parser.add_argument("--seed", type=int, default=0)
+    seed_options(parser)
     parser.add_argument("--gpu", type=int, default=0)
-    parser.add_argument("--batch_size", type=int, default=32)
-    parser.add_argument("--epochs", type=int, default=30)
-    parser.add_argument("--patience", type=int, default=5)
-    parser.add_argument("--in_len", type=int, choices=[96], default=96)
-    parser.add_argument("--fusion_mode", choices=["gated_residual"], default="gated_residual")
-    parser.add_argument("--dino_pool", choices=["none"], default="none")
-    parser.add_argument("--use_tod", action="store_true", default=True, help="Always enabled")
-    parser.add_argument("--lr", type=float, choices=[1e-4], default=1e-4)
-    parser.add_argument("--weight_decay", type=float, choices=[1e-4], default=1e-4)
-    parser.add_argument("--dropout", type=float, choices=[0.1], default=0.1)
+    parser.add_argument("--batch_size", type=int, default=BATCH_SIZE)
+    parser.add_argument("--epochs", type=int, default=MAX_EPOCHS)
+    parser.add_argument("--patience", type=int, default=PATIENCE)
+    fixed = parser.add_argument_group("Fixed GlucoImg settings")
+    fixed.add_argument("--in_len", type=int, choices=[HISTORY], default=HISTORY)
+    fixed.add_argument("--fusion_mode", choices=["gated_residual"], default="gated_residual")
+    fixed.add_argument("--dino_pool", choices=["none"], default="none")
+    fixed.add_argument("--use_tod", action="store_true", default=True, help="Always enabled")
+    fixed.add_argument("--lr", type=float, choices=[LEARNING_RATE], default=LEARNING_RATE)
+    fixed.add_argument("--weight_decay", type=float, choices=[WEIGHT_DECAY], default=WEIGHT_DECAY)
+    fixed.add_argument("--dropout", type=float, choices=[DROPOUT], default=DROPOUT)
     parser.add_argument("--plan", action="store_true", help="Print equivalent run.py commands and exit")
     args = parser.parse_args(argv)
+    check_seeds(parser, args.seeds)
     if min(args.batch_size, args.epochs, args.patience) < 1 or args.gpu < 0:
         parser.error("Invalid batch size, epochs, patience or device")
     return args
 
 
 def stages(args):
-    shared = ["--data", str(args.data), "--out", str(args.out), "--seeds", str(args.seed)]
+    common = ["--data", str(args.data), "--out", str(args.out)]
+    seeds = ["--seeds", *map(str, args.seeds)]
     train = [
-        *shared,
         "--device",
         f"cuda:{args.gpu}",
         "--batch",
@@ -68,25 +71,26 @@ def stages(args):
         str(args.patience),
     ]
     image = IMAGE_NAMES[args.image_type]
-    if any(run_folder(args, image, args.seed, h).exists() for h in args.horizons):
-        raise FileExistsError("An image fit already exists. Choose a fresh output directory.")
-    # Group candidates with the same missing horizons. Existing records are
-    # independently revalidated by rank, including settings and weights.
     pending = {}
-    for model in SEQUENCE_MODELS:
-        missing = []
-        for h in HORIZONS:
-            folder = run_folder(args, model, args.seed, h)
-            if not folder.exists():
-                missing.append(str(h))
-            elif not (folder / "fit.json").is_file():
-                raise ValueError(f"Incomplete fit in {folder}")
-        if missing:
-            pending.setdefault(tuple(missing), []).append(model)
-    for subset, models in pending.items():
-        yield ["fit", *train, "--models", *models, "--horizons", *subset]
-    yield ["rank", *shared]
-    yield ["fit", *train, "--models", image, "--horizons", *map(str, args.horizons)]
+    for seed in args.seeds:
+        for h in args.horizons:
+            folder = run_folder(args, image, seed, h)
+            if folder.exists():
+                raise FileExistsError(f"Image fit already exists in {folder}")
+        for model in SEQUENCE_MODELS:
+            missing = []
+            for h in HORIZONS:
+                folder = run_folder(args, model, seed, h)
+                if not folder.exists():
+                    missing.append(str(h))
+                elif not (folder / "fit.json").is_file():
+                    raise ValueError(f"Incomplete fit in {folder}")
+            if missing:
+                pending.setdefault((seed, tuple(missing)), []).append(model)
+    for (seed, subset), models in pending.items():
+        yield ["fit", *common, "--seeds", str(seed), *train, "--models", *models, "--horizons", *subset]
+    yield ["rank", *common, *seeds]
+    yield ["fit", *common, *seeds, *train, "--models", image, "--horizons", *map(str, args.horizons)]
 
 
 if __name__ == "__main__":

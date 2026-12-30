@@ -4,6 +4,8 @@ import numpy as np
 from PIL import Image, ImageDraw
 from scipy.signal.windows import tukey
 
+from lib.protocol import HISTORY
+
 REPRESENTATIONS = ("spectrogram", "line", "rp", "gaf", "mtf")
 SIZE = 224
 
@@ -14,8 +16,7 @@ def norm01(a):
 
 
 def spectrogram(x):
-    # STFT with a periodic Tukey window, 16 samples, hop 4, no padding,
-    # no detrending and no one-sided PSD correction.
+    """Log power from unpadded, undetrended frames with a periodic Tukey window."""
     frames = np.lib.stride_tricks.sliding_window_view(np.asarray(x, np.float64), 16)[::4]
     stft = np.fft.rfft(frames * tukey(16, alpha=0.25, sym=False), axis=-1)
     return np.log1p(np.abs(stft) ** 2).T
@@ -23,11 +24,10 @@ def spectrogram(x):
 
 def render(history, kind):
     x = np.asarray(history, dtype=np.float64)
-    if x.shape != (96,) or not np.isfinite(x).all():
+    if x.shape != (HISTORY,) or not np.isfinite(x).all():
         raise ValueError("Expected 96 finite CGM samples")
     if kind == "line":
-        # Expand the plotting axis if a held-out reading exceeds the train range.
-        # Keep the sequence intact, including peaks outside [0, 1].
+        # Extend the axis for readings outside the training range.
         lo, hi = min(0.0, x.min()), max(1.0, x.max())
         canvas = Image.new("L", (SIZE, SIZE), 255)
         ys = 211 - 199 * ((x - lo) / (hi - lo))

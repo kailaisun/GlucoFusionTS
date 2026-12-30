@@ -1,10 +1,4 @@
-"""Held-out spectrogram interventions for a single frozen forecasting model.
-
-Use 'python run.py interpret --data raw_data --out runs/paper' after fitting.
-Each random control uses the same area and median fill as the extreme boxes.
-The overlap statistic uses the historical linear projection of input times onto
-the displayed spectrogram, a descriptive approximation to the windowed STFT.
-"""
+"""Spectrogram masking and temporal overlap on held-out windows."""
 
 import hashlib
 
@@ -45,7 +39,6 @@ class MaskedInputs(Inputs):
 
     def pixels(self, i, seq):
         rgb = super().pixels(i, seq)
-        # All three channels of a rendered spectrogram are identical.
         gray = rgb[:, :, 0]
         key = f"{self.windows.subject[i]}|{self.windows.origin[i]}"
         y, x = region(gray, self.variant, key)
@@ -53,12 +46,13 @@ class MaskedInputs(Inputs):
         return rgb
 
 
-def overlap(windows):
+def overlap(windows, *, measured_only=False):
     """Future glucose defines strata only. No future values affect model inputs."""
     delta = windows.y_raw - windows.x_raw[:, -1]
+    eligible = windows.measured if measured_only else np.ones(len(windows), dtype=bool)
     result = {}
     for label, sign in (("rise", 1), ("fall", -1)):
-        selected = np.flatnonzero(delta * sign >= CHANGE)
+        selected = np.flatnonzero(eligible & (delta * sign >= CHANGE))
         hits = 0
         for i in selected:
             history = windows.x_raw[i]
@@ -77,6 +71,13 @@ def overlap(windows):
     return result
 
 
+def error_summary(residuals):
+    return dict(
+        mae_mgdl=float(np.mean(np.abs(residuals))),
+        rmse_mgdl=float(np.sqrt(np.mean(np.square(residuals)))),
+    )
+
+
 def analyze(net, windows, batch, device):
     if net.training or any(p.requires_grad for p in net.parameters()):
         raise ValueError("Interpretation requires a frozen evaluation checkpoint")
@@ -86,18 +87,18 @@ def analyze(net, windows, batch, device):
         "random": [f"random_{i}" for i in range(DRAWS)],
         "high": ["high"],
     }
-    metrics = {}
+    metrics, measured = {}, {}
     for name, masks in variants.items():
         residuals = []
         for mask in masks:
             data = Inputs(windows, "glucoimg") if mask is None else MaskedInputs(windows, mask)
             pred = predictions(net, DataLoader(data, batch_size=batch, shuffle=False), device)
             residuals.append(errors(windows, pred))
-        # Average losses over masks and windows. Averaging forecasts changes the experiment.
-        metrics[name] = dict(
-            mae_mgdl=float(np.mean(np.abs(residuals))),
-            rmse_mgdl=float(np.sqrt(np.mean(np.square(residuals)))),
-        )
+        # Average losses across random masks before computing RMSE.
+        residuals = np.stack(residuals)
+        metrics[name] = error_summary(residuals)
+        if windows.measured.any():
+            measured[name] = error_summary(residuals[:, windows.measured])
     return dict(
         box_pixels=BOX,
         fill="image median",
@@ -108,10 +109,17 @@ def analyze(net, windows, batch, device):
         windows=len(windows),
         masking=metrics,
         overlap=overlap(windows),
+        measured_targets_only=dict(
+            windows=int(windows.measured.sum()),
+            masking=measured,
+            overlap=overlap(windows, measured_only=True),
+        )
+        if measured
+        else None,
     )
 
 
-def aggregate(reports):
+def _aggregate(reports):
     """Give horizons equal weight for errors. Pool overlap counts across forecast targets."""
     pooled = {}
     for label in ("rise", "fall"):
@@ -125,3 +133,10 @@ def aggregate(reports):
             for metric in ("mae_mgdl", "rmse_mgdl")
         }
     return dict(mean_across_horizons=means, pooled_target_overlap=pooled)
+
+
+def aggregate(reports):
+    result = _aggregate(reports)
+    measured = [r["measured_targets_only"] for r in reports]
+    result["measured_targets_only"] = _aggregate(measured) if all(measured) else None
+    return result

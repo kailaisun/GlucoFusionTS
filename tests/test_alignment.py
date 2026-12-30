@@ -145,7 +145,6 @@ class PairingTests(unittest.TestCase):
             for (seq, rgb, tod), labels in loader:
                 sizes.append(len(labels))
                 for x, image, clock, y in zip(seq, rgb, tod, labels, strict=True):
-                    # Identify a sample by its actual history, independently of sampler order.
                     (i,) = np.flatnonzero(np.all(self.w.x == x.numpy(), axis=1))
                     seen.append(i)
                     np.testing.assert_array_equal(clock.numpy(), self.w.tod[i])

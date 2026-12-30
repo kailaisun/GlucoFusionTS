@@ -1,17 +1,13 @@
-"""Sequence baselines for one independently fitted glucose forecasting horizon.
-
-Each model consumes the same 96 normalized CGM readings as SeqOnly. The
-training code supplies the target for that horizon and owns all data splits.
-"""
+"""Sequence baselines with one scalar output per input window."""
 
 import math
 
 import torch
 from torch import nn
 
+from lib.protocol import DROPOUT, HISTORY
+
 NEURAL_NAMES = ("lstm", "gru", "tcn", "transformer", "patchtst")
-HISTORY = 96
-DROPOUT = 0.1
 
 
 def _check_history(x: torch.Tensor) -> None:

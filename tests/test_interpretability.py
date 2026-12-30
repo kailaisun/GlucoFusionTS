@@ -50,6 +50,7 @@ class InterventionTests(unittest.TestCase):
         self.assertEqual([g["windows"] for g in overlap(w).values()], [1, 1])
         with self.assertRaises(ValueError):
             analyze(SequenceProbe(), w, 2, "cpu")
+        w.measured[0] = False
         r = analyze(SequenceProbe().eval(), w, 2, "cpu")
         for error in r["masking"].values():
             for metric, value in error.items():
@@ -57,3 +58,10 @@ class InterventionTests(unittest.TestCase):
         summary = aggregate([r, r])
         self.assertEqual(summary["pooled_target_overlap"]["rise"]["windows"], 2)
         self.assertEqual(summary["mean_across_horizons"], r["masking"])
+        self.assertEqual(r["measured_targets_only"]["windows"], 3)
+        self.assertEqual(
+            summary["measured_targets_only"]["pooled_target_overlap"]["rise"]["windows"], 0
+        )
+        self.assertEqual(
+            summary["measured_targets_only"]["pooled_target_overlap"]["fall"]["windows"], 2
+        )

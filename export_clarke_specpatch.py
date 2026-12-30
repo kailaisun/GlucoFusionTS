@@ -1,14 +1,10 @@
-"""Evaluate frozen validation-selected models on paired held-out windows.
-
-Each test/predictions.csv contains reference, prediction and Clarke zone per
-target. Use run.py external for evaluation with ShanghaiT2DM.
-"""
+"""Evaluate paired forecasts on held-out subjects and export Clarke zones."""
 
 import argparse
 from pathlib import Path
 
-from lib.multimodal_dataset import HORIZONS
-from run import main, parse_args
+from lib.protocol import BATCH_SIZE, HORIZONS
+from run import check_seeds, main, parse_args, seed_options
 from train_mamba_single_img import IMAGE_NAMES, horizons
 
 
@@ -23,14 +19,15 @@ def evaluation_args(argv=None):
         help="Experiment directory created by the training script",
     )
     parser.add_argument("--horizons", type=horizons, default=HORIZONS)
-    parser.add_argument("--seed", type=int, default=0)
-    parser.add_argument("--batch_size", type=int, default=32)
+    seed_options(parser)
+    parser.add_argument("--batch_size", type=int, default=BATCH_SIZE)
     parser.add_argument("--gpu", type=int, default=0)
     parser.add_argument("--image_type", choices=IMAGE_NAMES, default="spectrogram")
     parser.add_argument(
         "--image-only", action="store_true", help="Skip an already evaluated SeqOnly model"
     )
     args = parser.parse_args(argv)
+    check_seeds(parser, args.seeds)
     names = [IMAGE_NAMES[args.image_type]]
     if not args.image_only:
         names.insert(0, "seqonly")
@@ -45,7 +42,7 @@ def evaluation_args(argv=None):
         "--batch",
         str(args.batch_size),
         "--seeds",
-        str(args.seed),
+        *map(str, args.seeds),
         "--models",
         *names,
         "--horizons",

@@ -6,7 +6,7 @@ import numpy as np
 
 SPLITS = ("train", "val", "test")
 SPLIT_SEED = 0
-# Exact counts in SPLITS order. Broll uses the GLUCOBENCH filename iglu.csv.
+# Train, validation, test. Broll is distributed as iglu.csv.
 SUBJECT_COUNTS = {
     "iglu": (3, 1, 1),
     "colas": (120, 40, 41),
@@ -33,14 +33,12 @@ def split(subject_ids, cohort, *, linked=()):
     if len(ids) != sum(counts):
         raise ValueError(f"{cohort}: expected {sum(counts)} eligible subjects, found {len(ids)}")
     _, n_val, n_test = counts
-    # Reuse the original sorted-ID draw order. Model seeds never enter here.
     rng = np.random.RandomState(SPLIT_SEED)
     test = {ids[i] for i in rng.choice(len(ids), n_test, replace=False)}
     remaining = [person for person in ids if person not in test]
     val = {remaining[i] for i in rng.choice(len(remaining), n_val, replace=False)}
     groups = {"train": set(remaining) - val, "val": val, "test": test}
-    # Keep all copies of a recording in one partition. Change only the
-    # necessary assignments within the cohort, independent of model scores.
+    # Keep linked recordings together while preserving the cohort quotas.
     linked = tuple(linked)
     linked_ids = set().union(*linked)
     if not linked_ids <= set(ids):

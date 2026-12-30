@@ -11,7 +11,6 @@ from lib.baselines import NEURAL_NAMES, build_baseline
 class TestBaselines(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        # Tiny CPU batches are slower when dispatched to all cores on a large host.
         cls.addClassCleanup(torch.set_num_threads, torch.get_num_threads())
         torch.set_num_threads(1)
 

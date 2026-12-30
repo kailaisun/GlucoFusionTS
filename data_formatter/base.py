@@ -38,8 +38,7 @@ def clean_records(frame, cohort):
     frame["gl"] = pd.to_numeric(frame.gl, errors="raise")
     if not np.isfinite(frame.gl).all() or frame.time.isna().any():
         raise ValueError("Invalid CGM or timestamp")
-    # Hall has two equal readings in one rounded minute. Never drop unrelated
-    # records by positional row number after a dataframe has been reindexed.
+    # Coalesce only identical measurements at the same rounded minute.
     frame = frame.drop_duplicates(["id", "time", "gl"])
     if frame.duplicated(["id", "time"]).any():
         raise ValueError("Conflicting observations for one participant at one time")
@@ -86,7 +85,6 @@ def split_records(frame, cohort):
     owner = {person: pool for pool in SPLITS for person in groups[pool]}
     result = {pool: [] for pool in SPLITS}
     for ordinal, (person, spans) in enumerate(eligible.items()):
-        # Cohort-qualified local labels are metadata only. No ID is a model input.
         key = f"{cohort}-{ordinal:04d}"
         for segment, (times, values) in enumerate(spans):
             minutes = (times - times[0]).astype("timedelta64[m]").astype(np.int64)

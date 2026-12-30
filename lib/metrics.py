@@ -5,7 +5,6 @@ import pandas as pd
 
 
 def clarke_zones(reference, prediction):
-    # Same boundary conventions as the study's Clarke export.
     r, p = np.asarray(reference, float), np.asarray(prediction, float)
     z = np.full(r.shape, "B")
     z[((r < 70) | (r > 240)) & (p >= 70) & (p < 180)] = "D"
@@ -45,6 +44,21 @@ def metrics(frame):
     )
 
 
+def stratified_metrics(frame):
+    strata = {
+        group: {key: metrics(g) for key, g in frame.groupby(group)}
+        for group in ("cohort", "population", "range_group")
+    }
+    strata["absolute_change"] = {
+        name: metrics(group) if len(group) else None
+        for name, group in (
+            ("below_70_mgdl", frame[frame.abs_change < 70]),
+            ("at_least_70_mgdl", frame[frame.abs_change >= 70]),
+        )
+    }
+    return strata
+
+
 def evaluate(w, predictions):
     p = w.scaler.inverse(predictions)
     if p.shape != w.y_raw.shape or not np.isfinite(p).all():
@@ -79,17 +93,11 @@ def evaluate(w, predictions):
     observed = frame.loc[frame.target_measured]
     report = dict(
         pooled=metrics(frame),
+        interpolated_targets=len(frame) - len(observed),
         measured_targets_only=metrics(observed) if len(observed) else None,
-        threshold_counting_unit="one forecast target per window; no episode merging",
+        measured_strata=stratified_metrics(observed) if len(observed) else None,
+        threshold_counting_unit="one forecast target per window, without episode merging",
         window_sha256=w.digest(),
+        **stratified_metrics(frame),
     )
-    report["absolute_change"] = {
-        name: metrics(group) if len(group) else None
-        for name, group in (
-            ("below_70_mgdl", frame[frame.abs_change < 70]),
-            ("at_least_70_mgdl", frame[frame.abs_change >= 70]),
-        )
-    }
-    for group in ("cohort", "population", "range_group"):
-        report[group] = {key: metrics(g) for key, g in frame.groupby(group)}
     return frame, report

@@ -1,4 +1,4 @@
-"""Table 2 traditional baselines. The caller fits a new estimator per horizon."""
+"""Classical glucose forecasting baselines."""
 
 import numpy as np
 from numpy.lib.stride_tricks import sliding_window_view
@@ -15,10 +15,8 @@ CLASSICAL_NAMES = ("linear", "rf", "gb", "lightgbm", "arima")
 class PooledARIMA(RegressorMixin, BaseEstimator):
     """ARIMA(5,1,0) without drift, fitted by pooled conditional least squares.
 
-    A fixed order avoids per-test-participant AutoARIMA fitting. Each training
-    history contributes its own difference sequences. No lag spans a window
-    boundary. The future glucose target is not an observed lag. Forecasts
-    recursively integrate predicted differences from each observed origin.
+    Differences are formed within each training window. Forecasts recursively
+    integrate predicted differences from the last observed value.
     """
 
     order = 5
@@ -37,8 +35,6 @@ class PooledARIMA(RegressorMixin, BaseEstimator):
         x = self._histories(x)
         if np.shape(y) != (len(x),):
             raise ValueError("Each training history needs a scalar target")
-        # Estimate only from the horizon's eligible training histories. Never
-        # append y at t+h as if it were the next five-minute observation.
         sequences = sliding_window_view(np.diff(x, axis=1), self.order + 1, axis=1)
         design = sequences.reshape(-1, self.order + 1)
         self.coef_ = np.linalg.lstsq(design[:, :-1], design[:, -1], rcond=None)[0]

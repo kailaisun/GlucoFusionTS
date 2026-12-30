@@ -1,4 +1,4 @@
-"""Single-output, single-horizon optimization. Only train and validation enter fitting."""
+"""Neural training and validation for a single horizon."""
 
 import math
 import random
@@ -11,9 +11,7 @@ from torch.utils.data import DataLoader, Dataset
 
 from lib.images import render
 from lib.models import IMAGE_MODELS, build_model
-
-LEARNING_RATE = 1e-4
-WEIGHT_DECAY = 1e-4
+from lib.protocol import LEARNING_RATE, WEIGHT_DECAY
 
 
 class Inputs(Dataset):
@@ -31,7 +29,6 @@ class Inputs(Dataset):
         return np.array(render(seq.numpy(), self.kind))
 
     def __getitem__(self, i):
-        # Index once, then derive the image from the actual sequence tensor.
         seq = torch.from_numpy(self.windows.x[i])
         features = (seq,)
         if self.kind:

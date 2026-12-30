@@ -1,4 +1,4 @@
-"""Fit, compare validation MAEs, or score a frozen experiment in separate commands."""
+"""Train, rank and evaluate single-horizon glucose forecasting models."""
 
 import argparse
 import hashlib
@@ -16,8 +16,6 @@ from torch.utils.data import DataLoader
 
 from lib.classical import CLASSICAL_NAMES, build_classical
 from lib.engine import (
-    LEARNING_RATE,
-    WEIGHT_DECAY,
     Inputs,
     checkpoint_path,
     errors,
@@ -35,6 +33,7 @@ from lib.multimodal_dataset import (
     source_hashes,
     source_windows,
 )
+from lib.protocol import BATCH_SIZE, DROPOUT, LEARNING_RATE, MAX_EPOCHS, PATIENCE, WEIGHT_DECAY
 
 ALL_MODELS = (*SEQUENCE_MODELS, *IMAGE_MODELS, *CLASSICAL_NAMES)
 PRIMARY = ("seqonly", "glucoimg")
@@ -46,7 +45,6 @@ def sha256(path):
 
 def implementation():
     root = Path(__file__).resolve().parent
-    # Exclude unrelated upstream utilities in a full GLUCOBENCH checkout.
     modules = (
         "run.py",
         "data_formatter/base.py",
@@ -59,6 +57,7 @@ def implementation():
         "lib/metrics.py",
         "lib/models.py",
         "lib/multimodal_dataset.py",
+        "lib/protocol.py",
         "lib/shanghai.py",
     )
     return {name: sha256(root / name) for name in modules}
@@ -99,7 +98,7 @@ def fit(args, identity, train, val, folder):
             loss="MSE",
             lr=LEARNING_RATE,
             weight_decay=WEIGHT_DECAY,
-            dropout=0.1,
+            dropout=DROPOUT,
             epochs_limit=args.epochs,
             patience=args.patience,
             batch=args.batch,
@@ -147,10 +146,12 @@ def validation_report(args, common):
     if tuple(common) != HORIZONS:
         raise ValueError("Ranking requires all six horizons")
     ranking = {}
+    fit_hashes = {}
     settings = None
     fields = ("optimizer", "loss", "lr", "weight_decay", "dropout", "epochs_limit", "patience", "batch")
     for name in SEQUENCE_MODELS:
         ranking[name] = []
+        fit_hashes[name] = {}
         for h, shared in common.items():
             for seed in args.seeds:
                 folder = run_folder(args, name, seed, h)
@@ -164,10 +165,12 @@ def validation_report(args, common):
                     raise ValueError("Sequence candidates used different training settings")
                 if sha256(checkpoint_path(folder)) != record["checkpoint_sha256"]:
                     raise ValueError("Sequence checkpoint changed after validation")
+                fit_hashes[name][f"seed{seed}/h{h}"] = sha256(folder / "fit.json")
                 ranking[name].append(record["validation_mae_mgdl"])
     ordered = sorted((mean(v), name) for name, v in ranking.items())
     return dict(
         training_settings=settings,
+        fit_sha256=fit_hashes,
         horizons=list(common),
         seeds=list(args.seeds),
         subject_partition_sha256=common[HORIZONS[0]]["subject_partition_sha256"],
@@ -179,7 +182,6 @@ def validation_report(args, common):
 
 
 def selected_backbone(args, common):
-    """Only call the paper's MambaFormer configuration validation-selected if it won."""
     path = ranking_path(args)
     if not path.is_file():
         raise ValueError("Fit all sequence candidates and run rank with the same seeds first")
@@ -196,8 +198,7 @@ def selected_backbone(args, common):
             raise ValueError("GlucoImg and the sequence candidates must use the same training settings")
     if report["winner"] != "seqonly":
         raise ValueError(
-            f"Validation selected {report['winner']}. The manuscript's MambaFormer "
-            "architecture cannot be reported as the selected backbone for this ranking."
+            f"Validation selected {report['winner']}. GlucoImg requires MambaFormer (seqonly)."
         )
     return {"method": "validation", "winner": "seqonly", "report_sha256": sha256(path)}
 
@@ -266,14 +267,17 @@ def score(args, identity, windows, folder):
 
 
 def main(args):
-    # Load the same immutable source partition for every horizon and model.
     source = source_hashes(args.data)
     code = implementation()
     parts, scaler = load_all_splits(args.data)
     membership = partition_digest(parts)
-    # Bind one experiment directory to one partition and one source snapshot.
     lock = args.out / "subject_split.json"
-    snapshot = {"subject_partition_sha256": membership, "source_sha256": source}
+    snapshot = {
+        "subject_partition_sha256": membership,
+        "source_sha256": source,
+        "code_sha256": code,
+        "fixed_backbone": getattr(args, "fixed_backbone", False),
+    }
     if args.action == "fit":
         args.out.mkdir(parents=True, exist_ok=True)
         try:
@@ -282,7 +286,9 @@ def main(args):
         except FileExistsError:
             pass
     if not lock.is_file() or json.loads(lock.read_text()) != snapshot:
-        raise ValueError("Source snapshot or subject split mismatch. Use a new experiment directory.")
+        raise ValueError(
+            "Source or subject split mismatch, changed code or backbone protocol. Use a new experiment directory."
+        )
 
     def inputs(h):
         train = source_windows(parts, "train", scaler, h)
@@ -313,7 +319,9 @@ def main(args):
             if args.action == "rank":
                 report = validation_report(args, common)
                 write_json(ranking_path(args), report)
-                print(json.dumps(report, indent=2))
+                print(
+                    json.dumps({k: report[k] for k in ("winner", "mean_validation_mae_mgdl")}, indent=2)
+                )
                 return
             selection = selected_backbone(args, common)
 
@@ -333,8 +341,7 @@ def main(args):
                 fit(args, identity, train, val, folder)
         return
 
-    # Fail before scoring the first model if any requested fit is missing,
-    # incompatible or would overwrite an existing evaluation.
+    # Preflight all requested fits before scoring the first model.
     for h in args.horizons:
         if h not in common:
             common[h] = inputs(h)[2]
@@ -367,6 +374,23 @@ def main(args):
             print(json.dumps(combined, indent=2, allow_nan=False))
 
 
+def seed_options(parser):
+    parser.add_argument(
+        "--seeds",
+        "--seed",
+        type=int,
+        nargs="+",
+        default=[0],
+        help="Model seeds for one joint validation ranking",
+    )
+
+
+def check_seeds(parser, seeds):
+    if len(set(seeds)) != len(seeds) or any(s < 0 or s >= 2**32 for s in seeds):
+        parser.error("Seeds must be distinct integers from 0 through 4294967295")
+    seeds.sort()
+
+
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=["fit", "rank", "test", "external", "interpret"])
@@ -378,14 +402,15 @@ def parse_args(argv=None):
         action="store_true",
         help="Separate prespecified MambaFormer comparison without validation ranking",
     )
-    parser.add_argument("--seeds", type=int, nargs="+", default=[0])
+    seed_options(parser)
     parser.add_argument("--horizons", type=int, choices=HORIZONS, nargs="+", default=HORIZONS)
-    parser.add_argument("--epochs", type=int, default=30)
-    parser.add_argument("--patience", type=int, default=5)
-    parser.add_argument("--batch", type=int, default=32)
+    parser.add_argument("--epochs", type=int, default=MAX_EPOCHS)
+    parser.add_argument("--patience", type=int, default=PATIENCE)
+    parser.add_argument("--batch", type=int, default=BATCH_SIZE)
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--shanghai", type=Path, help="External Shanghai_T2DM workbooks")
     args = parser.parse_args(argv)
+    check_seeds(parser, args.seeds)
     if any(v < 1 for v in (args.epochs, args.patience, args.batch)):
         parser.error("Epochs, patience and batch size must be positive")
     if args.action == "rank":
@@ -398,8 +423,8 @@ def parse_args(argv=None):
         args.models = ["glucoimg"]
     if not args.models:
         args.models = SEQUENCE_MODELS if args.action == "fit" and not args.fixed_backbone else PRIMARY
-    if any(len(set(vals)) != len(vals) for vals in (args.seeds, args.models, args.horizons)):
-        parser.error("Repeated seed, model or horizon")
+    if any(len(set(vals)) != len(vals) for vals in (args.models, args.horizons)):
+        parser.error("Repeated model or horizon")
     if args.action == "external" and (not args.shanghai or not set(args.models) <= set(PRIMARY)):
         parser.error("external expects --shanghai and the primary models")
     if args.action != "rank" and any(m in IMAGE_MODELS or m == "seqonly" for m in args.models):

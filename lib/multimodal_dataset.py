@@ -9,10 +9,7 @@ import numpy as np
 
 from data_formatter.base import COHORTS, STEP, load_cohort
 from data_formatter.utils import SPLIT_SEED, SPLITS, SUBJECT_COUNTS, assert_disjoint
-
-HORIZONS = (15, 30, 45, 60, 75, 90)
-HISTORY = 96
-STRIDE = 12
+from lib.protocol import HISTORY, HORIZONS, STRIDE
 
 
 @dataclass(frozen=True)
@@ -36,8 +33,7 @@ class MinMax:
     def inverse(self, values):
         normalized = np.asarray(values, dtype=np.float64)
         raw = normalized * (self.high - self.low) + self.low
-        # Recover exact ties in the float32 training representation. Never
-        # round ordinary predictions or merge adjacent floating-point values.
+        # Restore exact float32 threshold ties without rounding adjacent predictions.
         for threshold in (70.0, 180.0):
             raw = np.where(normalized == float(self.normalize(threshold)), threshold, raw)
         return raw
@@ -58,7 +54,6 @@ def load_all_splits(folder):
 
 
 def verify_partition(parts):
-    """Check ownership across every segment before serving any split."""
     owners = {name: {s.subject for s in segments} for name, segments in parts.items()}
     assert_disjoint(owners)
     for name in SPLITS:
@@ -83,7 +78,7 @@ def check_duplicate_histories(parts):
 
 
 def subject_manifest(parts):
-    """Stable local aliases. Each row describes one person, regardless of segment count."""
+    """Return one row per cohort-qualified participant ID."""
     rows = sorted({(s.cohort, s.subject, name) for name in SPLITS for s in parts[name]})
     if len(rows) != len({subject for _, subject, _ in rows}):
         raise ValueError("Subject assigned more than once")
@@ -98,7 +93,6 @@ def partition_digest(parts):
 
 
 def source_windows(parts, name, scaler, horizon):
-    """Refuse to silently lose or transfer participants at a given horizon."""
     verify_partition(parts)
     if scaler != MinMax.fit(parts["train"]):
         raise ValueError("MinMax must be fitted on the source training partition")
@@ -122,8 +116,7 @@ def window_rows(segments, horizon):
             raise ValueError("Non-contiguous 5-minute segment")
         for i in range(0, len(seg.time) - HISTORY - steps + 1, STRIDE):
             origin = i + HISTORY - 1
-            # A measured endpoint ensures that all interpolated inputs are
-            # supported exclusively by readings available by forecast time.
+            # A measured endpoint prevents interpolation from using future observations.
             if not seg.measured[origin]:
                 continue
             target = origin + steps
@@ -178,7 +171,6 @@ class Windows:
         return np.column_stack((np.sin(angle), np.cos(angle))).astype(np.float32)
 
     def check_alignment(self):
-        """Reject a separately permuted sequence, clock or target before batching."""
         if (
             not np.array_equal(self.x, self.scaler.normalize(self.x_raw))
             or not np.array_equal(self.y, self.scaler.normalize(self.y_raw))

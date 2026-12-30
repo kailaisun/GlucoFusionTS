@@ -1,4 +1,4 @@
-"""Safety checks for the fit, ranking and evaluation entry points."""
+"""Training and evaluation workflow tests."""
 
 import json
 import unittest
@@ -48,6 +48,10 @@ class WorkflowTests(unittest.TestCase):
             self.assertFalse(list(a.out.rglob("predictions.csv")))
             with self.assertRaises(FileExistsError):
                 main(a)
+            a.fixed_backbone = True
+            with self.assertRaisesRegex(ValueError, "backbone protocol"):
+                main(a)
+            a.fixed_backbone = False
             a.action = "test"
             last = a.out / "arima" / "seed0" / "h90" / "fit.json"
             record = last.read_bytes()

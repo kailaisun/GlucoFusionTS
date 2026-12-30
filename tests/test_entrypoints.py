@@ -1,4 +1,4 @@
-"""The published commands and the revision runner must use the same protocol."""
+"""Command-line protocol checks."""
 
 import contextlib
 import io
@@ -28,6 +28,17 @@ class PublicCommands(unittest.TestCase):
             self.assertNotIn("--fixed-backbone", image)
             self.assertEqual(list(Path(tmp).iterdir()), [])
 
+    def test_joint_ranking_of_all_seeds(self):
+        with TemporaryDirectory() as tmp:
+            args = ["--results_dir", tmp, "--seeds", "4", "3", "2", "1", "0"]
+            plan = list(stages(options(args)))
+            self.assertEqual([cmd[0] for cmd in plan], ["fit"] * 5 + ["rank", "fit"])
+            for seed, cmd in enumerate(plan[:5]):
+                self.assertEqual(int(cmd[cmd.index("--seeds") + 1]), seed)
+            for cmd in [*plan[-2:], evaluation_args(args)]:
+                start = cmd.index("--seeds") + 1
+                self.assertEqual(cmd[start : start + 5], list("01234"))
+
     def test_no_pooled_token_or_horizon_override(self):
         with contextlib.redirect_stderr(io.StringIO()):
             for command in (
@@ -35,6 +46,8 @@ class PublicCommands(unittest.TestCase):
                 ["--horizons", "15,20"],
                 ["--in_len", "48"],
                 ["--dropout", "0.5"],
+                ["--seeds", "3", "3"],
+                ["--seed", "-1"],
                 ["--fusion_mode", "concat"],
             ):
                 with self.assertRaises(SystemExit):

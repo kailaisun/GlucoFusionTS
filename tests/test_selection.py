@@ -1,5 +1,6 @@
 """Validation-only selection must be bound to the current fit records."""
 
+import json
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -64,8 +65,6 @@ class SelectionTests(unittest.TestCase):
             validation_report(self.args, self.common)
 
     def test_mismatched_training_settings_rejected(self):
-        import json
-
         report = validation_report(self.args, self.common)
         write_json(ranking_path(self.args), report)
         self.args.action = "fit"
@@ -79,9 +78,18 @@ class SelectionTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "different training settings"):
                 validation_report(self.args, self.common)
 
-    def test_alternative_winner_not_mislabelled(self):
-        import json
+    def test_ranking_is_bound_to_validation_checkpoints(self):
+        write_json(ranking_path(self.args), validation_report(self.args, self.common))
+        folder = run_folder(self.args, "seqonly", 0, 75)
+        path = folder / "fit.json"
+        (folder / "best.pt").write_bytes(b"replacement")
+        record = json.loads(path.read_text())
+        record["checkpoint_sha256"] = sha256(folder / "best.pt")
+        write_json(path, record)
+        with self.assertRaisesRegex(ValueError, "Stale validation ranking"):
+            selected_backbone(self.args, self.common)
 
+    def test_alternative_winner_not_mislabelled(self):
         path = run_folder(self.args, "seqonly", 0, 75) / "fit.json"
         record = json.loads(path.read_text())
         record["history"][0]["val_mae_mgdl"] = record["validation_mae_mgdl"] = 60
